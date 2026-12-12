@@ -61,7 +61,15 @@ const itemTypeSchema = z.enum([
   'url',
   'secret',
   'structured',
+  'date',
+  'datetime',
 ]);
+
+// "YYYY-MM-DD" only — no time, no zone. Shared by constraintsSchema's
+// min_date/max_date (always this shape, per the contract) and compared as
+// plain strings below, which works because the format sorts lexicographically
+// the same as chronologically.
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
 const constraintsSchema = z
   .object({
@@ -79,6 +87,11 @@ const constraintsSchema = z
     min_count: z.number().int().nonnegative().max(200).optional(),
     max_count: z.number().int().positive().max(200).optional(),
     transparent_background: z.boolean().optional(),
+    // date/datetime only; whether that pairing holds is checked in
+    // itemDefinitionSchema's superRefine, which has the item's type —
+    // constraintsSchema itself does not.
+    min_date: z.string().regex(DATE_ONLY, 'Expected YYYY-MM-DD').optional(),
+    max_date: z.string().regex(DATE_ONLY, 'Expected YYYY-MM-DD').optional(),
   })
   .strict()
   .superRefine((c, ctx) => {
@@ -96,8 +109,64 @@ const constraintsSchema = z
         message: 'min_chars must not exceed max_chars',
       });
     }
+    // Plain string comparison is safe here: both are regex-anchored to
+    // "YYYY-MM-DD", which sorts lexicographically the same as chronologically.
+    if (c.min_date !== undefined && c.max_date !== undefined && c.min_date > c.max_date) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['min_date'],
+        message: 'min_date must not be after max_date',
+      });
+    }
   })
   .optional();
+
+// Conditional visibility: { item: "<earlier key>", equals: ... } or
+// { item: "<earlier key>", in: [...] }. Mirrors the server's own show_if
+// schema (server/src/schemas.ts) — see the contract this ships against for
+// the full semantics (chaining, hidden-item behaviour, visible/meta output).
+const showIfSchema = z
+  .object({
+    item: itemKeySchema,
+    equals: z.union([z.string().min(1).max(200), z.boolean()]).optional(),
+    in: z.array(z.string().min(1).max(200)).min(1).max(100).optional(),
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    const hasEquals = v.equals !== undefined;
+    const hasIn = v.in !== undefined;
+    if (hasEquals === hasIn) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: hasIn ? ['in'] : ['equals'],
+        message: 'show_if needs exactly one of `equals` or `in`.',
+      });
+    }
+  });
+
+// Flags a show_if that points FORWARD within the same items array (or at
+// itself) — a definite ordering error. A show_if.item that does not match any
+// key in this array is left alone: for add_items/update_item it may well name
+// an item already on the intake, which only the server can confirm or reject.
+function checkShowIfOrdering<T extends { key: string; show_if?: { item: string } }>(
+  items: T[],
+  ctx: z.RefinementCtx,
+): void {
+  items.forEach((item, idx) => {
+    if (!item.show_if) return;
+    const controllerIdx = items.findIndex((it) => it.key === item.show_if!.item);
+    if (controllerIdx !== -1 && controllerIdx >= idx) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [idx, 'show_if', 'item'],
+        message:
+          controllerIdx === idx
+            ? 'show_if.item cannot be the item itself.'
+            : `show_if.item "${item.show_if!.item}" must be defined earlier in this items array (or already exist on the intake).`,
+      });
+    }
+  });
+}
 
 // Every object below is strict, matching the API's own schemas. Zod strips
 // unknown keys by default, so a mistyped parameter used to vanish between the
@@ -132,6 +201,7 @@ export const itemDefinitionSchema = z
       })
       .strict()
       .optional(),
+    show_if: showIfSchema.optional(),
   })
   .strict()
   .superRefine((item, ctx) => {
@@ -175,6 +245,25 @@ export const itemDefinitionSchema = z
         code: z.ZodIssueCode.custom,
         path: ['assignee'],
         message: `assignee=owner cannot use type=${item.type}; owner items are ticked off, not uploaded to`,
+      });
+    }
+    if (
+      item.constraints &&
+      (item.constraints.min_date !== undefined || item.constraints.max_date !== undefined) &&
+      item.type !== 'date' &&
+      item.type !== 'datetime'
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['constraints'],
+        message: `min_date/max_date are only valid for type=date or type=datetime, not ${item.type}`,
+      });
+    }
+    if (item.show_if && item.assignee !== 'client') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['show_if'],
+        message: 'show_if is only for assignee=client items — an owner item is never shown to the client.',
       });
     }
   });
@@ -251,12 +340,19 @@ const updateItemSchema = z
     constraints: constraintsSchema.unwrap().nullable().optional(),
     options: z.array(itemOptionSchema).max(100).nullable().optional(),
     pattern: z.string().max(300).nullable().optional(),
+    // null clears the condition; the server is the authority on whether a
+    // non-null `item` resolves, since it may be any item already on the
+    // intake, not just one visible to this client.
+    show_if: showIfSchema.nullable().optional(),
     discard_submitted_value: z.boolean().optional(),
   })
   .strict()
   .refine(
     v => Object.keys(v).some(k => !['intake_id', 'item_key', 'discard_submitted_value'].includes(k)),
-    { message: 'Provide at least one field to change (type, label, help, required, constraints, options, pattern).' },
+    {
+      message:
+        'Provide at least one field to change (type, label, help, required, constraints, options, pattern, show_if).',
+    },
   );
 
 // Deliberately does not accept `email` — the portal link and magic token are
@@ -371,7 +467,8 @@ const defineIntakeSchema = z
       send: z.boolean().optional(),
       folder_id: z.string().min(1).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((v, ctx) => checkShowIfOrdering(v.items, ctx));
 
 // ─── MCP tool definitions (JSON schema, sent to the MCP client) ───────────────
 //
@@ -380,6 +477,31 @@ const defineIntakeSchema = z
 // must ask about first — so an annotation that flatters a tool is worse than
 // none at all. get_intake_results is the one worth reading twice: it sounds like
 // a read and is not one.
+
+// Shared input-schema fragment for an item's show_if, used identically by
+// define_intake and add_items (update_item adds its own nullable variant,
+// since there `show_if: null` clears the condition).
+const SHOW_IF_PROPERTY_SCHEMA = {
+  type: 'object' as const,
+  description:
+    'Hide this item from the client unless an earlier item\'s answer matches. Exactly one of `equals` ' +
+    '(string, or boolean for a controlling type=boolean item) or `in` (array of option values) is given. ' +
+    'A hidden item is never required, never chased, excluded from `missing` and from the submitted/total ' +
+    'count, and reads back as null with meta.<key>.visible=false — nothing already submitted is deleted. ' +
+    'Chains are fine (A controls B controls C); a controller that is itself hidden hides everything it controls.',
+  properties: {
+    item: { type: 'string', description: 'Key of the controlling item — must be defined earlier in this list.' },
+    equals: {
+      description: 'Show when the controlling item\'s value equals this (string for select, boolean for boolean).',
+    },
+    in: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Show when the controlling item\'s value is one of these (select/multiselect only).',
+    },
+  },
+  required: ['item'],
+};
 
 // Shared output-schema fragments, reused wherever more than one tool returns
 // the same shape verbatim (define_intake and add_items both echo FollowUpAdvice
@@ -466,11 +588,15 @@ Example:
   ]
 }
 
-Item types: text, longtext, file, file_list, image, color_list, select (one of options[]), multiselect (several of options[]; min_count/max_count in constraints), boolean, url, secret (encrypted; the value is shown only on the first retrieval), structured (requires schema with JSON Schema).
+Item types: text, longtext, file, file_list, image, color_list, select (one of options[]), multiselect (several of options[]; min_count/max_count in constraints), boolean, url, secret (encrypted; the value is shown only on the first retrieval), structured (requires schema with JSON Schema), date (value "YYYY-MM-DD"; optional constraints.min_date/max_date, inclusive), datetime (value ISO 8601 with a UTC offset, e.g. "2026-12-12T14:30:00+01:00"; a bare time without an offset is rejected; min_date/max_date compare against its date part).
+
+show_if on an item hides it from the client unless an earlier item's answer matches — e.g. { item: "approval", equals: "changes" } or { item: "has_domain", equals: true }, or { item: "reason", in: ["changes", "no"] } for several values. Chains are fine. A hidden item is not required, not chased, excluded from progress and from "missing"; get_intake_results returns it as null with meta.<key>.visible=false.
 
 DECISIONS — questions for the account holder, not the client. An item with assignee="owner" and type select/multiselect is a question only the account holder can answer ("does the discounted plan cost 19 or 29?"). It can carry an optional "proposed" answer, e.g. proposed = { value: "19", rationale: "matches the competitor we benchmarked" }, which is stored separately from the account holder's answer and clearly labelled as a proposal.
 
 get_intake_results returns the current answer with meta.<key>.decided_by: "owner" when the account holder answered in the dashboard, "agent_proposal" while only the proposal exists. A proposal cannot be confirmed through this API; only the account holder answers it.
+
+The client can also write a free-text note on any item, returned as meta.<key>.client_note — read it, it often qualifies the answer ("yes, but only until March").
 Item keys must be snake_case (e.g. "logo", "hero_copy", "ga4_id") — they become property names in get_intake_results.`,
     inputSchema: {
       type: 'object' as const,
@@ -630,6 +756,8 @@ Item keys must be snake_case (e.g. "logo", "hero_copy", "ga4_id") — they becom
                   'url',
                   'secret',
                   'structured',
+                  'date',
+                  'datetime',
                 ],
               },
               assignee: {
@@ -648,7 +776,8 @@ Item keys must be snake_case (e.g. "logo", "hero_copy", "ga4_id") — they becom
               constraints: {
                 type: 'object',
                 description:
-                  'Type-specific constraints: formats, min_width/min_height (image), min_chars/max_chars (text), min_count/max_count (file_list).',
+                  'Type-specific constraints: formats, min_width/min_height (image), min_chars/max_chars (text), ' +
+                  'min_count/max_count (file_list), min_date/max_date (date/datetime, "YYYY-MM-DD", inclusive).',
               },
               schema: {
                 type: 'object',
@@ -668,6 +797,7 @@ Item keys must be snake_case (e.g. "logo", "hero_copy", "ga4_id") — they becom
                 },
               },
               pattern: { type: 'string', description: 'Regex pattern for type=text validation (e.g. "^G-[A-Z0-9]+$").' },
+              show_if: SHOW_IF_PROPERTY_SCHEMA,
             },
             required: ['key', 'type', 'label'],
           },
@@ -781,6 +911,8 @@ Item keys must be snake_case (e.g. "logo", "hero_copy", "ga4_id") — they becom
 
 Use this to decide whether to send a manual reminder (send_chase), request a revision (request_revision), or fetch results (get_intake_results). Returns per-item status and chase history.
 
+An item with a show_if condition also carries show_if and visible — a hidden item (visible: false) is not required and is excluded from progress. An item the client wrote a note on carries client_note (string | null) — read it, it often qualifies the answer ("yes, but only until March").
+
 This is also the call a scheduled check should make when no webhook is registered — see follow_up in the define_intake response for the cadence. When status becomes "completed", fetch the results with get_intake_results and carry on with the work that was waiting on them.`,
     inputSchema: {
       type: 'object' as const,
@@ -816,6 +948,12 @@ This is also the call a scheduled check should make when no webhook is registere
               status: { type: 'string', enum: ['pending', 'submitted', 'needs_revision', 'approved'] },
               submitted_at: { type: ['string', 'null'] },
               label: { type: 'string' },
+              show_if: { ...SHOW_IF_PROPERTY_SCHEMA, description: 'Only present on an item that has a show_if condition.' },
+              visible: { type: 'boolean', description: 'Only present on an item that has a show_if condition.' },
+              client_note: {
+                type: ['string', 'null'],
+                description: "A note the client wrote about this item, if any — often qualifies the answer.",
+              },
             },
             required: ['key', 'status', 'label'],
           },
@@ -863,7 +1001,9 @@ Use only_new=true to get only items submitted since the last call (useful in web
 
 Returns { results: { <key>: <typed value> }, meta: { <key>: { type, status, submitted_at, first_reveal? } } }.
 
-For a DECISION item (assignee=owner, type select/multiselect), results holds the current answer and meta.<key>.decided_by is "owner" (answered by the account holder) or "agent_proposal" (only a proposal exists). Proposals are returned even without include_pending. A proposal does not bump revision, so only_new returns decisions the account holder has answered or changed since the last call.`,
+For a DECISION item (assignee=owner, type select/multiselect), results holds the current answer and meta.<key>.decided_by is "owner" (answered by the account holder) or "agent_proposal" (only a proposal exists). Proposals are returned even without include_pending. A proposal does not bump revision, so only_new returns decisions the account holder has answered or changed since the last call.
+
+An item with a show_if condition that is currently hidden has results.<key> = null and meta.<key> = { ..., show_if, visible: false } — this is not "not yet answered", it means the condition is not met. A client note on an item is meta.<key>.client_note (string | null); a new or changed note bumps revision, so only_new=true picks it up too. Read notes — they often qualify the answer ("yes, but only until March").`,
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -908,12 +1048,22 @@ For a DECISION item (assignee=owner, type select/multiselect), results holds the
               type: {
                 type: 'string',
                 enum: [
-                  'text', 'longtext', 'file', 'file_list', 'image',
-                  'color_list', 'select', 'multiselect', 'boolean', 'url', 'secret', 'structured',
+                  'text', 'longtext', 'file', 'file_list', 'image', 'color_list', 'select',
+                  'multiselect', 'boolean', 'url', 'secret', 'structured', 'date', 'datetime',
                 ],
               },
               status: { type: 'string', enum: ['pending', 'submitted', 'needs_revision', 'approved'] },
               submitted_at: { type: ['string', 'null'] },
+              show_if: { ...SHOW_IF_PROPERTY_SCHEMA, description: 'Only present on an item that has a show_if condition.' },
+              visible: {
+                type: 'boolean',
+                description:
+                  'Only present on an item that has a show_if condition; false means results.<key> is null because the condition is not met.',
+              },
+              client_note: {
+                type: ['string', 'null'],
+                description: "A note the client wrote about this item, if any — often qualifies the answer.",
+              },
               first_reveal: {
                 type: 'boolean',
                 description: 'Only present for type=secret: true on the call that reveals the plaintext value, false after.',
@@ -1115,7 +1265,7 @@ Returns { intakes: [...], total } where each intake includes intake_id, project_
 
 The client is notified about the new items. Existing items and their submitted values are not affected. Returns the updated intake object.
 
-Items must follow the same key/type/label rules as define_intake (snake_case keys, type-specific constraints).`,
+Items must follow the same key/type/label rules as define_intake (snake_case keys, type-specific constraints, including date/datetime and show_if). A new item's show_if may point at an item already on the intake, not just at another item in this same call.`,
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -1133,8 +1283,8 @@ Items must follow the same key/type/label rules as define_intake (snake_case key
               type: {
                 type: 'string',
                 enum: [
-                  'text', 'longtext', 'file', 'file_list', 'image',
-                  'color_list', 'select', 'multiselect', 'boolean', 'url', 'secret', 'structured',
+                  'text', 'longtext', 'file', 'file_list', 'image', 'color_list', 'select',
+                  'multiselect', 'boolean', 'url', 'secret', 'structured', 'date', 'datetime',
                 ],
               },
               label: { type: 'string', description: 'Human-readable label shown to the client.' },
@@ -1144,6 +1294,7 @@ Items must follow the same key/type/label rules as define_intake (snake_case key
               schema: { type: 'object' },
               options: { type: 'array', items: { type: 'object' } },
               pattern: { type: 'string' },
+              show_if: SHOW_IF_PROPERTY_SCHEMA,
             },
             required: ['key', 'type', 'label'],
           },
@@ -1195,7 +1346,9 @@ Reach for this when the field turns out to be the wrong shape: you asked for an 
 
 The item key cannot be changed — results come back under it, so renaming would break whatever reads them. Add a new item instead.
 
-If the client has already answered and the change would make their answer invalid, the call fails and nothing is touched. Repeat it with discard_submitted_value: true to clear the answer and ask them again. A change that leaves their answer valid (a new label, a wider limit) never discards anything.`,
+If the client has already answered and the change would make their answer invalid, the call fails and nothing is touched. Repeat it with discard_submitted_value: true to clear the answer and ask them again. A change that leaves their answer valid (a new label, a wider limit) never discards anything.
+
+show_if can be set to add or change a condition, or to null to remove one — the controlling item it names may be anywhere else on the intake; the server checks that it resolves and that this item is still eligible to be conditional (assignee=client).`,
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -1204,8 +1357,8 @@ If the client has already answered and the change would make their answer invali
         type: {
           type: 'string',
           enum: [
-            'text', 'longtext', 'file', 'file_list', 'image',
-            'color_list', 'select', 'multiselect', 'boolean', 'url', 'secret', 'structured',
+            'text', 'longtext', 'file', 'file_list', 'image', 'color_list', 'select',
+            'multiselect', 'boolean', 'url', 'secret', 'structured', 'date', 'datetime',
           ],
         },
         label: { type: 'string', description: 'Human-readable label shown to the client.' },
@@ -1213,10 +1366,16 @@ If the client has already answered and the change would make their answer invali
         required: { type: 'boolean' },
         constraints: {
           type: ['object', 'null'],
-          description: 'Same shape as define_intake, e.g. { "formats": ["svg","png","pdf"] }. null clears all constraints.',
+          description:
+            'Same shape as define_intake, e.g. { "formats": ["svg","png","pdf"] } or { "min_date": "2026-01-01" }. null clears all constraints.',
         },
         options: { type: ['array', 'null'], items: { type: 'object' } },
         pattern: { type: ['string', 'null'] },
+        show_if: {
+          ...SHOW_IF_PROPERTY_SCHEMA,
+          type: ['object', 'null'],
+          description: SHOW_IF_PROPERTY_SCHEMA.description + ' Set to null to remove the condition.',
+        },
         discard_submitted_value: {
           type: 'boolean',
           description: 'Go ahead even though it throws away what the client already sent. Only set this after the call has failed once for that reason.',
@@ -1894,6 +2053,7 @@ export async function callAddItems(
       intake_id: z.string().min(1),
       items: z.array(itemDefinitionSchema).min(1).max(50),
     })
+    .superRefine((v, ctx) => checkShowIfOrdering(v.items, ctx))
     .safeParse(args);
   if (!parsed.success) return validationError(parsed.error.issues);
 

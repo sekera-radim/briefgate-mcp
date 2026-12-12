@@ -30,9 +30,11 @@ hours or days to respond and will need reminders.
 1. **`define_intake`** — create the intake with `project_name`, `client`
    (email, name, language), and an `items` array describing exactly what you
    need (type: `text`, `longtext`, `file`, `file_list`, `image`,
-   `color_list`, `select`, `multiselect`, `boolean`, `url`, `secret` or
-   `structured`, with constraints). This emails the client a no-account
-   portal link and starts automatic chasing. Save the returned `intake_id`.
+   `color_list`, `select`, `multiselect`, `boolean`, `url`, `secret`,
+   `structured`, `date` or `datetime`, with constraints). An item can also
+   carry `show_if` to hide it unless an earlier item's answer matches. This
+   emails the client a no-account portal link and starts automatic chasing.
+   Save the returned `intake_id`.
 2. **Tell the user it was sent.** Report the `portal_url` and that BriefGate
    will chase the client automatically — do not treat this as done. If the
    response has `invitation_sent: false`, the client was not emailed (an
@@ -54,7 +56,8 @@ hours or days to respond and will need reminders.
    note instead of accepting bad data.
 7. **`get_intake_results`** — once status is `completed` (or to check partial
    progress), fetch the typed values and carry on with the work that was
-   waiting on them.
+   waiting on them. Read `meta.<key>.client_note` if present — a free-text
+   note the client left on that item, often qualifying the answer.
 
 ## Important: secrets are revealed once
 

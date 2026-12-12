@@ -28,7 +28,9 @@ export type ItemType =
   | 'boolean'
   | 'url'
   | 'secret'
-  | 'structured';
+  | 'structured'
+  | 'date'
+  | 'datetime';
 
 export type ItemStatus = 'pending' | 'submitted' | 'needs_revision' | 'approved';
 export type IntakeStatus = 'draft' | 'sent' | 'in_progress' | 'completed' | 'archived';
@@ -51,6 +53,23 @@ export interface ItemConstraints {
   min_count?: number;
   max_count?: number;
   transparent_background?: boolean;
+  /** type=date/datetime only, "YYYY-MM-DD", inclusive. */
+  min_date?: string;
+  /** type=date/datetime only, "YYYY-MM-DD", inclusive. */
+  max_date?: string;
+}
+
+/**
+ * Makes an item visible to the client only while a condition on an earlier
+ * item in the same intake holds — e.g. "show `changes` only if `approval`
+ * equals 'changes'". Exactly one of `equals`/`in` is set. The server is the
+ * authority on whether `item` resolves (it may be a key already on the
+ * intake, not necessarily one in the same request).
+ */
+export interface ShowIf {
+  item: string;
+  equals?: string | boolean;
+  in?: string[];
 }
 
 export interface ItemDefinition {
@@ -66,6 +85,8 @@ export interface ItemDefinition {
   assignee?: 'client' | 'owner';
   /** The answer an agent is proceeding on for an owner decision it cannot make. */
   proposed?: { value: string | string[]; rationale?: string };
+  /** Only valid on assignee="client" items — see ShowIf. */
+  show_if?: ShowIf;
 }
 
 export interface FollowUpAdvice {
@@ -97,6 +118,12 @@ export interface IntakeStatusResult {
     status: ItemStatus;
     submitted_at?: string;
     label: string;
+    /** Only present on an item that has a show_if condition. */
+    show_if?: ShowIf;
+    /** Only present on an item that has a show_if condition. */
+    visible?: boolean;
+    /** A note the client wrote about this item, if any — often qualifies the answer. */
+    client_note?: string | null;
   }>;
   chases: Array<{
     channel: string;
@@ -120,6 +147,12 @@ export interface IntakeResults {
       type: ItemType;
       status: ItemStatus;
       submitted_at?: string;
+      /** Only present on an item that has a show_if condition. */
+      show_if?: ShowIf;
+      /** Only present on an item that has a show_if condition; false means `results.<key>` is null. */
+      visible?: boolean;
+      /** A note the client wrote about this item, if any — often qualifies the answer. */
+      client_note?: string | null;
     }
   >;
 }

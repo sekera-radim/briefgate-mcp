@@ -189,6 +189,92 @@ describe('itemDefinitionSchema', () => {
     });
     expect(result.success).toBe(true);
   });
+
+  it('accepts a valid date item', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'move_in_date',
+      type: 'date',
+      label: 'Move-in date',
+      constraints: { min_date: '2026-01-01', max_date: '2026-12-31' },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it('accepts a valid datetime item', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'kickoff_call',
+      type: 'datetime',
+      label: 'Kickoff call',
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it('rejects min_date/max_date on a type that is not date/datetime', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'hero_copy',
+      type: 'longtext',
+      label: 'Homepage headline',
+      constraints: { min_date: '2026-01-01' },
+    });
+    expect(result.success).toBe(false);
+    const issues = result.success ? [] : result.error.issues;
+    expect(issues.some((i) => /min_date\/max_date are only valid for type=date or type=datetime/.test(i.message))).toBe(true);
+  });
+
+  // ─── show_if ──────────────────────────────────────────────────────────────
+
+  it('accepts show_if with equals', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'domain',
+      type: 'url',
+      label: 'Domain',
+      show_if: { item: 'has_domain', equals: true },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it('accepts show_if with in', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'reason',
+      type: 'text',
+      label: 'Why?',
+      show_if: { item: 'approval', in: ['changes', 'no'] },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it('rejects show_if with neither equals nor in', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'reason',
+      type: 'text',
+      label: 'Why?',
+      show_if: { item: 'approval' },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('rejects show_if with both equals and in', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'reason',
+      type: 'text',
+      label: 'Why?',
+      show_if: { item: 'approval', equals: 'changes', in: ['changes', 'no'] },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('rejects show_if on an assignee=owner item (never shown to the client)', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'follow_up_call',
+      type: 'boolean',
+      label: 'Follow-up call',
+      assignee: 'owner',
+      show_if: { item: 'approval', equals: 'changes' },
+    });
+    expect(result.success).toBe(false);
+    const issues = result.success ? [] : result.error.issues;
+    expect(issues.some((i) => /show_if is only for assignee=client items/.test(i.message))).toBe(true);
+  });
 });
 
 // ─── constraintsSchema: cross-field and bound validation ──────────────────────
@@ -246,6 +332,99 @@ describe('constraintsSchema (via itemDefinitionSchema.constraints)', () => {
       constraints: { min_chars: 10, max_chars: 400 },
     });
     expect(result.success).toBe(true);
+  });
+
+  it('rejects min_date after max_date', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'move_in_date',
+      type: 'date',
+      label: 'Move-in date',
+      constraints: { min_date: '2026-12-31', max_date: '2026-01-01' },
+    });
+    expect(result.success).toBe(false);
+    const issues = result.success ? [] : result.error.issues;
+    expect(issues.some((i) => /min_date must not be after max_date/.test(i.message))).toBe(true);
+  });
+
+  it('rejects a malformed min_date', () => {
+    const result = itemDefinitionSchema.safeParse({
+      key: 'move_in_date',
+      type: 'date',
+      label: 'Move-in date',
+      constraints: { min_date: '31-12-2026' },
+    });
+    expect(result.success).toBe(false);
+  });
+});
+
+// ─── show_if ordering across an items array ───────────────────────────────────
+//
+// itemDefinitionSchema only validates one item at a time, so the "earlier in
+// the list" rule lives in checkShowIfOrdering, applied to the full items array
+// by defineIntakeSchema and callAddItems's own schema.
+
+describe('show_if ordering (define_intake / add_items)', () => {
+  it('callDefineIntake accepts a show_if that points at an earlier item', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      mockOk({ intake_id: 'in_1', portal_url: 'https://p.briefgate.dev/1', status: 'sent', items: [] }),
+    );
+    const result = await callDefineIntake(config, {
+      project_name: 'Test',
+      client: { email: 'client@example.com', name: 'Jana' },
+      items: [
+        { key: 'has_domain', type: 'boolean', label: 'Do you have a domain?' },
+        { key: 'domain', type: 'url', label: 'Domain', show_if: { item: 'has_domain', equals: true } },
+      ],
+    });
+    expect(result.isError).toBeFalsy();
+  });
+
+  it('callDefineIntake rejects a show_if that points FORWARD in the same items array', async () => {
+    const result = await callDefineIntake(config, {
+      project_name: 'Test',
+      client: { email: 'client@example.com', name: 'Jana' },
+      items: [
+        { key: 'domain', type: 'url', label: 'Domain', show_if: { item: 'has_domain', equals: true } },
+        { key: 'has_domain', type: 'boolean', label: 'Do you have a domain?' },
+      ],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/must be defined earlier/);
+  });
+
+  it('callDefineIntake rejects a show_if that points at itself', async () => {
+    const result = await callDefineIntake(config, {
+      project_name: 'Test',
+      client: { email: 'client@example.com', name: 'Jana' },
+      items: [
+        { key: 'domain', type: 'url', label: 'Domain', show_if: { item: 'domain', equals: true } },
+      ],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/cannot be the item itself/);
+  });
+
+  it('callAddItems allows a show_if pointing at a key not in this call (an item already on the intake)', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      mockOk({ intake_id: 'in_1', portal_url: 'https://p.briefgate.dev/1', status: 'in_progress', items: [] }),
+    );
+    const result = await callAddItems(config, {
+      intake_id: 'in_1',
+      items: [{ key: 'domain', type: 'url', label: 'Domain', show_if: { item: 'has_domain', equals: true } }],
+    });
+    expect(result.isError).toBeFalsy();
+  });
+
+  it('callAddItems rejects a show_if pointing forward within the new items', async () => {
+    const result = await callAddItems(config, {
+      intake_id: 'in_1',
+      items: [
+        { key: 'domain', type: 'url', label: 'Domain', show_if: { item: 'has_domain', equals: true } },
+        { key: 'has_domain', type: 'boolean', label: 'Do you have a domain?' },
+      ],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/must be defined earlier/);
   });
 });
 
@@ -813,6 +992,41 @@ describe('callUpdateItem', () => {
 
     const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string)).toMatchObject({ discard_submitted_value: true });
+  });
+
+  it('sends a new show_if condition', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(mockOk({ item: { key: 'domain' } }));
+
+    await callUpdateItem(config, {
+      intake_id: 'in_1',
+      item_key: 'domain',
+      show_if: { item: 'has_domain', equals: true },
+    });
+
+    const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({ show_if: { item: 'has_domain', equals: true } });
+  });
+
+  // show_if: null clears the condition — the server is the authority on
+  // whether a non-null `item` resolves, since it may name any item already on
+  // the intake, not just one in this one call.
+  it('clears show_if with show_if: null', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(mockOk({ item: { key: 'domain' } }));
+
+    await callUpdateItem(config, { intake_id: 'in_1', item_key: 'domain', show_if: null });
+
+    const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({ show_if: null });
+  });
+
+  it('rejects a show_if with neither equals nor in', async () => {
+    const result = await callUpdateItem(config, {
+      intake_id: 'in_1',
+      item_key: 'domain',
+      show_if: { item: 'has_domain' },
+    });
+    expect(result.isError).toBe(true);
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
 });
 

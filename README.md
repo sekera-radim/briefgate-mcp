@@ -339,6 +339,13 @@ items:
   - { key: "website_url", type: "url", label: "Current website URL", required: false }
   - { key: "service_tier", type: "select", label: "Service package",
       options: [{ value: "basic", label: "Basic" }, { value: "pro", label: "Pro" }] }
+  - { key: "go_live_date", type: "date", label: "Preferred go-live date",
+      constraints: { min_date: "2026-01-01" } }
+  - { key: "kickoff_call", type: "datetime", label: "Kickoff call" }
+  - { key: "domain", type: "url", label: "Domain to point at the new site",
+      show_if: { item: "has_existing_site", equals: true } }
+//   show_if hides "domain" from the client unless has_existing_site is true — a
+//   hidden item is not required, not chased, and comes back as null in results.
 // folder_id: "fld_1"
 //   Put the intake straight into an existing folder from list_folders instead
 //   of leaving it unfiled.
@@ -351,6 +358,10 @@ items:
 
 **Item key rules:** must be `snake_case` (e.g. `logo`, `hero_copy`, `ga4_id`). Keys become property names in `get_intake_results` — no uppercase, no spaces, no hyphens.
 
+**`date`** values are `"YYYY-MM-DD"`; `min_date`/`max_date` constraints (inclusive) apply to both. **`datetime`** values are ISO 8601 with a UTC offset, e.g. `"2026-12-12T14:30:00+01:00"` — a bare time with no offset is rejected; `min_date`/`max_date` compare against its date part.
+
+**`show_if`** on an item (`{ item, equals }` or `{ item, in }`) hides it from the client unless an earlier item's current answer matches — `item` must be a `select`/`multiselect`/`boolean` item with `assignee: "client"`; the dependent item must also be `assignee: "client"`. Chains are fine (A → B → C). A hidden item is never required, chased, or counted toward progress, and its stored value is not deleted — `get_intake_results` returns it as `null` with `meta.<key>.visible: false`.
+
 Returns `{ intake_id, portal_url, status }`. Save `intake_id` for all follow-up calls.
 
 #### `get_intake_status`
@@ -361,7 +372,7 @@ Check which items are submitted, pending, or need revision. Includes the history
 intake_id: "in_8f3k"
 ```
 
-Returns per-item status and a full chase history.
+Returns per-item status and a full chase history. An item with a `show_if` condition also carries `show_if` and `visible` (a hidden item is excluded from progress); an item the client wrote a note on carries `client_note` (`string | null`) — read it, it often qualifies the answer ("yes, but only until March").
 
 #### `get_intake_results`
 
@@ -374,6 +385,8 @@ include_pending: false  // omit unsubmitted items
 ```
 
 Returns `{ results: { logo: "https://signed...", hero_copy: "text...", wp_admin: "s3cr3t" }, meta: { ... } }`.
+
+A hidden `show_if` item has `results.<key>: null` and `meta.<key>: { ..., show_if, visible: false }` — this means the condition isn't met, not "not yet answered". `meta.<key>.client_note` (`string | null`) is a note the client wrote on that item; a new or changed note bumps revision, so `only_new: true` picks it up too.
 
 #### `request_revision`
 
@@ -437,6 +450,8 @@ discard_submitted_value: false      // true is required if the change invalidate
 ```
 
 Returns the updated item. If the client already submitted a value that the new definition would reject, the call fails with `item_answer_would_be_discarded` until you pass `discard_submitted_value: true`.
+
+`show_if` can also be set or changed here (`show_if: { item: "has_domain", equals: true }`), or cleared with `show_if: null` — the controlling item it names can be anywhere else on the intake; the server checks that it resolves.
 
 #### `update_intake`
 
