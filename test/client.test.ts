@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   apiRequest,
+  segment,
   createIntake,
   getIntakeStatus,
   getIntakeResults,
@@ -471,5 +472,17 @@ describe('sendChase', () => {
     const [, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string) as Record<string, unknown>;
     expect(body['channel']).toBe('sms');
+  });
+});
+
+describe('ids in paths', () => {
+  it('cannot turn one request into another', async () => {
+    vi.mocked(fetch).mockResolvedValue(mockResponse(200, {}));
+    await getIntakeStatus(config, 'in_1/results?x=');
+    const url = new URL(String(vi.mocked(fetch).mock.calls[0]![0]));
+    expect(url.pathname).toBe('/v1/intakes/in_1%2Fresults%3Fx%3D/status');
+    expect(url.search).toBe('');
+    await expect(getIntakeStatus(config, '..')).rejects.toThrow('Not a valid id');
+    expect(segment('in_AbC-1')).toBe('in_AbC-1');
   });
 });

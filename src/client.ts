@@ -357,6 +357,15 @@ export async function createIntake(
   );
 }
 
+/**
+ * One value as one part of a path. An id reaches these tools from a model, which may have read it in
+ * somebody's document: "in_1/results?x=" would otherwise turn a status check into another request.
+ */
+export function segment(value: string): string {
+  if (value === '' || value === '.' || value === '..') throw new Error(`Not a valid id: "${value}"`);
+  return encodeURIComponent(value);
+}
+
 export async function listIntakes(
   config: BriefGateConfig,
   params: {
@@ -383,7 +392,7 @@ export async function getIntakeStatus(
   config: BriefGateConfig,
   intakeId: string,
 ): Promise<IntakeStatusResult> {
-  return apiRequest<IntakeStatusResult>(config, 'GET', `/intakes/${intakeId}/status`);
+  return apiRequest<IntakeStatusResult>(config, 'GET', `/intakes/${segment(intakeId)}/status`);
 }
 
 export async function getIntakeResults(
@@ -395,7 +404,7 @@ export async function getIntakeResults(
   if (params.only_new) qs.set('only_new', 'true');
   if (params.include_pending) qs.set('include_pending', 'true');
   const query = qs.toString() ? `?${qs.toString()}` : '';
-  return apiRequest<IntakeResults>(config, 'GET', `/intakes/${intakeId}/results${query}`);
+  return apiRequest<IntakeResults>(config, 'GET', `/intakes/${segment(intakeId)}/results${query}`);
 }
 
 export async function addItems(
@@ -403,7 +412,7 @@ export async function addItems(
   intakeId: string,
   items: ItemDefinition[],
 ): Promise<IntakeCreated> {
-  return apiRequest<IntakeCreated>(config, 'POST', `/intakes/${intakeId}/items`, { items });
+  return apiRequest<IntakeCreated>(config, 'POST', `/intakes/${segment(intakeId)}/items`, { items });
 }
 
 export async function updateItem(
@@ -412,7 +421,7 @@ export async function updateItem(
   itemKey: string,
   changes: Record<string, unknown>,
 ): Promise<{ item: Record<string, unknown>; discarded_submitted_value?: boolean }> {
-  return apiRequest(config, 'PATCH', `/intakes/${intakeId}/items/${encodeURIComponent(itemKey)}`, changes);
+  return apiRequest(config, 'PATCH', `/intakes/${segment(intakeId)}/items/${segment(itemKey)}`, changes);
 }
 
 export async function updateIntake(
@@ -420,7 +429,7 @@ export async function updateIntake(
   intakeId: string,
   changes: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  return apiRequest(config, 'PATCH', `/intakes/${intakeId}`, changes, undefined, {
+  return apiRequest(config, 'PATCH', `/intakes/${segment(intakeId)}`, changes, undefined, {
     // This route's only 409 is an archived intake; say so in words an agent
     // can act on rather than relaying the API's wording.
     409: 'This intake is archived and its settings can no longer be changed.',
@@ -444,7 +453,7 @@ export async function addRecipient(
   intakeId: string,
   payload: { email: string; name?: string },
 ): Promise<Record<string, unknown>> {
-  return apiRequest(config, 'POST', `/intakes/${intakeId}/recipients`, payload);
+  return apiRequest(config, 'POST', `/intakes/${segment(intakeId)}/recipients`, payload);
 }
 
 export async function removeRecipient(
@@ -452,7 +461,7 @@ export async function removeRecipient(
   intakeId: string,
   email: string,
 ): Promise<Record<string, unknown>> {
-  return apiRequest(config, 'DELETE', `/intakes/${intakeId}/recipients/${encodeURIComponent(email)}`);
+  return apiRequest(config, 'DELETE', `/intakes/${segment(intakeId)}/recipients/${segment(email)}`);
 }
 
 export async function reinstateRecipient(
@@ -463,7 +472,7 @@ export async function reinstateRecipient(
   return apiRequest<RecipientReinstated>(
     config,
     'POST',
-    `/intakes/${intakeId}/recipients/${encodeURIComponent(email)}/reinstate`,
+    `/intakes/${segment(intakeId)}/recipients/${segment(email)}/reinstate`,
     undefined,
     undefined,
     {
@@ -485,7 +494,7 @@ export async function requestRevision(
   return apiRequest<{ status: string; item_key: string }>(
     config,
     'POST',
-    `/intakes/${intakeId}/revision`,
+    `/intakes/${segment(intakeId)}/revision`,
     { item_key: itemKey, note },
   );
 }
@@ -495,7 +504,7 @@ export async function sendChase(
   intakeId: string,
   channel?: 'email' | 'sms',
 ): Promise<{ sent: true }> {
-  return apiRequest<{ sent: true }>(config, 'POST', `/intakes/${intakeId}/chase`, {
+  return apiRequest<{ sent: true }>(config, 'POST', `/intakes/${segment(intakeId)}/chase`, {
     ...(channel !== undefined && { channel }),
   });
 }
@@ -533,7 +542,7 @@ export async function deleteWebhook(
   config: BriefGateConfig,
   id: string,
 ): Promise<{ deleted: true }> {
-  return apiRequest<{ deleted: true }>(config, 'DELETE', `/webhooks/${id}`);
+  return apiRequest<{ deleted: true }>(config, 'DELETE', `/webhooks/${segment(id)}`);
 }
 
 export async function getUsage(config: BriefGateConfig): Promise<UsageResult> {
